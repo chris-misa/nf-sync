@@ -1,0 +1,4 @@
+[submodule "nfdump"]
+	path = nfdump
+	url = https://github.com/phaag/nfdump.git
+	branch = 1.8.x
