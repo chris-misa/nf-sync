@@ -1,0 +1,20 @@
+{
+  "nfdump": "./nfdump/src/nfdump/nfdump",
+  "nfanon": "./nfdump/src/nfanon/nfanon",
+  "anonymization_key": "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "ip4ranges": [
+    "192.0.2.0/24",
+    "198.51.100.0/24",
+    "203.0.113.0/24"
+  ],
+  "ip6ranges": [
+    "2001:db8::/32",
+    "3fff::/20"
+  ],
+  "routers": [
+    { "name": "router1", "source": "/path/to/router1" },
+    { "name": "router2", "source": "/path/to/router2" }
+  ],
+  "work_dir": "/var/lib/nf-sync",
+  "remote": "user@host:/path/to/files/"
+}

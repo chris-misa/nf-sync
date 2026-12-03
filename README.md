@@ -11,7 +11,7 @@ Note: this project references nfdump (the 1.8.x branch in particular) as a submo
 
     ./nf_sync.py nf_sync.json
 
-Each run it scans each router's local source directory for new (not yet processed) `nfcapd.*` capture files, splits each one by flow direction, anonymizes the internal side of each direction with `nfanon`, and rsyncs the results to the remote destination:
+Each run it scans each router's local source directory for `nfcapd.*` capture files whose outputs are not yet on the remote destination, splits each one by flow direction, anonymizes the internal side of each direction with `nfanon`, and rsyncs the results to the remote destination:
 
     <remote>/<router>_ingress/    dst internal, src external    (dst anonymized)
     <remote>/<router>_egress/     src internal, dst external    (src anonymized)
@@ -20,8 +20,8 @@ Each run it scans each router's local source directory for new (not yet processe
 
 The source directory's substructure (e.g. nfsen's `YYYY/MM/DD` date directories) is preserved inside each per-direction directory.
 
-Which internal addresses get anonymized is defined by the `ip4ranges`/`ip6ranges` config entries. All site-specific information (anonymization key, IP ranges, routers, local and remote paths) lives in the config file; see `nf_sync.example.json` for a template with placeholder values — in particular, replace `anonymization_key` with the real 32-byte CryptoPAn key (64 hex digits, `0x`-prefixed or not) before use. The remote destination is any rsync target (e.g. `user@host:/path/`), reached via your normal ssh configuration.
+Which internal addresses get anonymized is defined by the `ip4ranges`/`ip6ranges` config entries. All site-specific information (anonymization key, IP ranges, routers, local and remote paths) lives in the config file; see `example_config.json` for a template with placeholder values — in particular, replace `anonymization_key` with the real 32-byte CryptoPAn key (64 hex digits, `0x`-prefixed or not) before use. The remote destination is an ssh-style rsync target (`user@host:/path`): besides the rsync transfer, the script makes one ssh call per run to list the files already on the remote, so it needs the same ssh access.
 
-Processed files are staged in `spool_dir` and removed after a successful rsync; `state_dir` remembers which input files have already been synced, and doubles as the location of the run lock (only one instance runs at a time). If `remote` is null, the script just processes everything into the spool without rsyncing or marking anything as done, which is handy for testing.
+Which files are new is determined by the destination itself: each run lists the `nfcapd.*` files already on the remote and processes only inputs whose four direction outputs are missing. There is no local state to drift out of sync, and files lost on the remote are automatically re-sent. Processed files are staged in `work_dir/spool`, which is emptied after a successful rsync; `work_dir/lock` ensures only one instance runs at a time. If `remote` is null, the script processes everything into the spool without rsyncing anything — handy for testing, but note that every run reprocesses all input files in that mode.
 
 Output files are LZ4-compressed nfcapd files readable with the standard nfdump tools (1.8.x).

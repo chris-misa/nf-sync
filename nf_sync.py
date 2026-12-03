@@ -15,11 +15,14 @@ per-router, per-direction directories:
 The source directory's substructure (e.g. nfsen's YYYY/MM/DD date dirs) is
 preserved inside each per-direction directory.
 
-Which files are new is remembered in a small state directory; processed
-files are staged in a spool directory and deleted after a successful rsync,
-so nothing accumulates locally.  All site-specific settings (tool paths,
-routers, internal IP ranges, anonymization key, local and remote paths) come
-from a JSON config file; nothing is hard-coded here.
+The remote destination is the record of what has already been synced: each
+run lists the nfcapd files it already has (one ssh command) and processes
+only input files whose outputs are missing.  There is no local bookkeeping
+to drift out of sync, and files lost on the remote are re-sent automatically.
+Processed files are staged in a scratch spool directory that is emptied
+after a successful rsync.  All site-specific settings (tool paths, routers,
+internal IP ranges, anonymization key, local and remote paths) come from a
+JSON config file; nothing is hard-coded here.
 
 Exit status is non-zero if any file failed to process or rsync failed.
 """
@@ -30,6 +33,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -48,8 +52,6 @@ ANON_FLAGS = {
     "internal": [],
     "external": None,
 }
-
-DEFAULT_RSYNC_ARGS = ["-a", "--chmod=Fugo+r,Fugo-wx"]
 
 
 def fail(message):
@@ -73,7 +75,6 @@ def normalize_key(key):
 
 
 def load_config(path):
-    """Load and double check the config json file"""
     try:
         with open(path) as f:
             cfg = json.load(f)
@@ -81,7 +82,7 @@ def load_config(path):
         fail(f"cannot read config {path}: {e}")
 
     required = ["nfdump", "nfanon", "anonymization_key", "ip4ranges",
-                "ip6ranges", "routers", "spool_dir", "state_dir"]
+                "ip6ranges", "routers", "work_dir"]
     for key in required:
         if key not in cfg:
             fail(f"config {path}: missing '{key}'")
@@ -158,20 +159,51 @@ def run(cmd):
     return True
 
 
+def parse_remote(remote):
+    """Split an rsync destination like user@host:/dest/path into the ssh
+    host and the destination path."""
+    if remote.startswith("rsync://"):
+        fail(f"remote '{remote}': an ssh style destination (user@host:/path) "
+             "is required, because the remote is listed via ssh")
+    host, sep, path = remote.partition(":")
+    if not (host and sep and path):
+        fail(f"invalid remote '{remote}': expected user@host:/path")
+    return host, path.rstrip("/") or "/"
+
+
+def remote_listing(host, path):
+    """nfcapd file paths (relative to the destination root) already on the
+    remote, fetched with a single ssh command."""
+    command = (f"cd {shlex.quote(path)} || exit 3; "
+               "find . -type f -name 'nfcapd.*' -print0")
+    cmd = ["ssh", "-o", "BatchMode=yes", host, command]
+    try:
+        proc = subprocess.run(cmd, capture_output=True)
+    except OSError as e:
+        fail(f"cannot run ssh: {e}")
+    if proc.returncode == 3:
+        # the destination directory does not exist yet; everything is new
+        print(f"remote destination {path} does not exist yet")
+        return set()
+    if proc.returncode != 0:
+        print(f"nf_sync: remote listing failed ({proc.returncode}): "
+              f"{' '.join(cmd)}", file=sys.stderr)
+        for output in (proc.stdout, proc.stderr):
+            if output.strip():
+                print(output.decode(errors="replace").rstrip(), file=sys.stderr)
+        fail("cannot list the remote destination")
+    return {line.decode(errors="replace")[2:]  # strip the leading "./"
+            for line in proc.stdout.split(b"\x00") if line}
+
+
 def process_file(cfg, filters, source, dirs, rel):
     """Split one nfcapd file into dirs/<direction>/rel, anonymizing the
     internal side of each direction.  Returns True on success."""
     for direction, filter_expr in filters.items():
-
-        # Make sure the (local) output directory exists
         out = dirs[direction] / rel
         out.parent.mkdir(parents=True, exist_ok=True)
-
-        # Run nfdump to extract direction-specific file
         ok = run([cfg["nfdump"], "-q", "-z=lz4", "-r", str(source),
                   "-w", str(out), filter_expr])
-
-        # Run nfanon to anonymize direction-specific file in-place
         if ok and ANON_FLAGS[direction] is not None:
             ok = run([cfg["nfanon"], "-A", cfg["anonymization_key"],
                       *ANON_FLAGS[direction], "-r", str(out)])
@@ -182,17 +214,16 @@ def process_file(cfg, filters, source, dirs, rel):
     return True
 
 
-def new_files(source, done):
-    """nfcapd files under source (recursively) not yet processed, as
-    (path relative to source, full path) pairs."""
+def new_files(source):
+    """nfcapd capture files under source (recursively), as (path relative
+    to source, full path) pairs."""
     files = []
     for root, dirnames, names in os.walk(source):
         dirnames.sort()
         for name in sorted(names):
             if NFCAPD_NAME.match(name):
-                rel = Path(os.path.relpath(root, source)) / name
-                if rel.as_posix() not in done:
-                    files.append((rel, Path(root) / name))
+                files.append((Path(os.path.relpath(root, source)) / name,
+                              Path(root) / name))
     return files
 
 
@@ -205,65 +236,69 @@ def main():
 
     cfg = load_config(args.config)
     filters = direction_filters(cfg)
-    spool = Path(cfg["spool_dir"])
-    state = Path(cfg["state_dir"])
-    state.mkdir(parents=True, exist_ok=True)
+    work = Path(cfg["work_dir"])
+    spool = work / "spool"
 
     # one instance at a time; the lock is held until the process exits
-    lock = open(state / "lock", "w")
+    work.mkdir(parents=True, exist_ok=True)
+    lock = open(work / "lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         fail("another instance is already running")
 
-    done_groups = []  # (state file, successfully processed names) per router
+    # the remote is the record of what has already been synced
+    if cfg.get("remote"):
+        host, path = parse_remote(cfg["remote"])
+        remote_files = remote_listing(host, path)
+    else:
+        remote_files = set()
+
+    # the spool is scratch space: leftovers from a failed run are
+    # meaningless, because "done" is decided by the remote listing
+    shutil.rmtree(spool, ignore_errors=True)
+
+    processed = 0
     failures = 0
     for router in cfg["routers"]:
-        state_file = state / f"{router['name']}.processed"
-        done = set()
-        try:
-            done = set(state_file.read_text().splitlines())
-        except FileNotFoundError:
-            pass
-        pending = new_files(router["source"], done)
+        dirs = {d: spool / f"{router['name']}_{d}" for d in filters}
+        pending = []
+        for rel, source in new_files(router["source"]):
+            # an input is done when all four direction outputs exist
+            # on the remote
+            if any(f"{router['name']}_{d}/{rel.as_posix()}" not in remote_files
+                   for d in filters):
+                pending.append((rel, source))
         if not pending:
             print(f"{router['name']}: no new files")
             continue
-
-        dirs = {d: spool / f"{router['name']}_{d}" for d in filters}
-
-        names = []
         for rel, source in pending:
             print(f"{router['name']}: processing {rel.as_posix()}")
             if process_file(cfg, filters, source, dirs, rel):
-                names.append(rel.as_posix())
+                processed += 1
             else:
                 failures += 1
-        done_groups.append((state_file, names))
 
-    total = sum(len(names) for _, names in done_groups)
-
-    if total == 0 and not any(p.is_file() for p in spool.rglob("*")):
+    if processed == 0:
         print(f"Files processed: 0, failed: {failures}")
         sys.exit(1 if failures else 0)
 
     if not cfg.get("remote"):
-        print(f"no remote configured; {total} processed file(s) left in "
-              f"{spool}, nothing marked as done")
+        print(f"no remote configured; {processed} processed file(s) left in "
+              f"{spool}; every run reprocesses all input files in this mode")
     else:
         print(f"rsync: {spool}/ -> {cfg['remote']}")
-        cmd = ["rsync", *cfg.get("rsync_args", DEFAULT_RSYNC_ARGS),
+        # -a copies recursively preserving times; --chmod makes the files
+        # read-only on the destination, like the old version's chmod 0444.
+        # Never add --delete: the spool holds only the current run's
+        # files, so deleting receiver-side would wipe the whole archive.
+        cmd = ["rsync", "-a", "--chmod=Fugo+r,Fugo-wx",
                f"{spool}/", cfg["remote"]]
         if not run(cmd):
-            fail("rsync failed; processed files kept in spool for retry, "
-                 "nothing marked as done")
-        for state_file, names in done_groups:
-            with open(state_file, "a") as f:
-                for name in names:
-                    f.write(f"{name}\n")
+            fail("rsync failed; will retry next run")
         shutil.rmtree(spool)
 
-    print(f"Files processed: {total}, failed: {failures}")
+    print(f"Files processed: {processed}, failed: {failures}")
     sys.exit(1 if failures else 0)
 
 
