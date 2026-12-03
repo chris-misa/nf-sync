@@ -162,9 +162,6 @@ def run(cmd):
 def parse_remote(remote):
     """Split an rsync destination like user@host:/dest/path into the ssh
     host and the destination path."""
-    if remote.startswith("rsync://"):
-        fail(f"remote '{remote}': an ssh style destination (user@host:/path) "
-             "is required, because the remote is listed via ssh")
     host, sep, path = remote.partition(":")
     if not (host and sep and path):
         fail(f"invalid remote '{remote}': expected user@host:/path")
