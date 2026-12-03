@@ -24,9 +24,10 @@ after a successful rsync.  All site-specific settings (tool paths, routers,
 internal IP ranges, anonymization key, local and remote paths) come from a
 JSON config file; nothing is hard-coded here.
 
-With --test the remote is not contacted at all: every input file is
-processed into the spool, and the remote commands that were skipped are
-printed.
+With --local-only nothing is sent to the remote: every input file is
+processed into the spool, which is kept for inspection, and the remote
+commands that were skipped are printed.  Unlike a dry run, the files
+really are processed; only the remote calls are skipped.
 
 Exit status is non-zero if any file failed to process or rsync failed.
 """
@@ -237,10 +238,12 @@ def main():
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("config", help="path to the JSON configuration file")
-    parser.add_argument("--test", action="store_true",
-                        help="process files into the spool without "
-                             "contacting the remote; the skipped remote "
-                             "commands are printed")
+    parser.add_argument("--local-only", action="store_true",
+                        help="fully process every input file into the "
+                             "spool without contacting the remote: "
+                             "nothing is sent and the spool is kept for "
+                             "inspection; the skipped remote commands "
+                             "are printed")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -258,8 +261,8 @@ def main():
 
     # the remote is the record of what has already been synced
     host, path = parse_remote(cfg["remote"])
-    if args.test:
-        print(f'test mode: skipping remote listing (ssh -o BatchMode=yes '
+    if args.local_only:
+        print(f'local-only: skipping remote listing (ssh -o BatchMode=yes '
               f'{host} "{listing_command(path)}")')
         remote_files = set()
     else:
@@ -300,9 +303,9 @@ def main():
     # files, so deleting receiver-side would wipe the whole archive.
     cmd = ["rsync", "-a", "--chmod=Fugo+r,Fugo-wx",
            f"{spool}/", cfg["remote"]]
-    if args.test:
-        print(f"test mode: skipping rsync (would run: {' '.join(cmd)})")
-        print(f"test mode: {processed} processed file(s) left in {spool}; "
+    if args.local_only:
+        print(f"local-only: skipping rsync (would run: {' '.join(cmd)})")
+        print(f"local-only: {processed} processed file(s) left in {spool}; "
               "every run reprocesses all input files in this mode")
     else:
         print(f"rsync: {spool}/ -> {cfg['remote']}")
