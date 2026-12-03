@@ -148,7 +148,9 @@ def direction_filters(cfg):
 
 
 def run(cmd):
-    """Run a command; print its output and return False if it fails."""
+    """Run a command; print its output and return False if it fails.
+    Careful to only print command name in case its arguments have a
+    key that shouldn't go to stderr."""
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True)
     except OSError as e:
@@ -156,7 +158,7 @@ def run(cmd):
         return False
     if proc.returncode != 0:
         print(f"nf_sync: command failed ({proc.returncode}): "
-              f"{' '.join(cmd)}", file=sys.stderr)
+              f"{cmd[0]}", file=sys.stderr)
         for output in (proc.stdout, proc.stderr):
             if output.strip():
                 print(output.rstrip(), file=sys.stderr)
