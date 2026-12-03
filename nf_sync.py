@@ -24,6 +24,10 @@ after a successful rsync.  All site-specific settings (tool paths, routers,
 internal IP ranges, anonymization key, local and remote paths) come from a
 JSON config file; nothing is hard-coded here.
 
+With --test the remote is not contacted at all: every input file is
+processed into the spool, and the remote commands that were skipped are
+printed.
+
 Exit status is non-zero if any file failed to process or rsync failed.
 """
 
@@ -82,7 +86,7 @@ def load_config(path):
         fail(f"cannot read config {path}: {e}")
 
     required = ["nfdump", "nfanon", "anonymization_key", "ip4ranges",
-                "ip6ranges", "routers", "work_dir"]
+                "ip6ranges", "routers", "work_dir", "remote"]
     for key in required:
         if key not in cfg:
             fail(f"config {path}: missing '{key}'")
@@ -168,12 +172,16 @@ def parse_remote(remote):
     return host, path.rstrip("/") or "/"
 
 
+def listing_command(path):
+    """The shell command run on the remote to list its nfcapd files."""
+    return (f"cd {shlex.quote(path)} || exit 3; "
+            "find . -type f -name 'nfcapd.*' -print0")
+
+
 def remote_listing(host, path):
     """nfcapd file paths (relative to the destination root) already on the
     remote, fetched with a single ssh command."""
-    command = (f"cd {shlex.quote(path)} || exit 3; "
-               "find . -type f -name 'nfcapd.*' -print0")
-    cmd = ["ssh", "-o", "BatchMode=yes", host, command]
+    cmd = ["ssh", "-o", "BatchMode=yes", host, listing_command(path)]
     try:
         proc = subprocess.run(cmd, capture_output=True)
     except OSError as e:
@@ -229,6 +237,10 @@ def main():
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("config", help="path to the JSON configuration file")
+    parser.add_argument("--test", action="store_true",
+                        help="process files into the spool without "
+                             "contacting the remote; the skipped remote "
+                             "commands are printed")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -245,11 +257,13 @@ def main():
         fail("another instance is already running")
 
     # the remote is the record of what has already been synced
-    if cfg.get("remote"):
-        host, path = parse_remote(cfg["remote"])
-        remote_files = remote_listing(host, path)
-    else:
+    host, path = parse_remote(cfg["remote"])
+    if args.test:
+        print(f'test mode: skipping remote listing (ssh -o BatchMode=yes '
+              f'{host} "{listing_command(path)}")')
         remote_files = set()
+    else:
+        remote_files = remote_listing(host, path)
 
     # the spool is scratch space: leftovers from a failed run are
     # meaningless, because "done" is decided by the remote listing
@@ -280,17 +294,18 @@ def main():
         print(f"Files processed: 0, failed: {failures}")
         sys.exit(1 if failures else 0)
 
-    if not cfg.get("remote"):
-        print(f"no remote configured; {processed} processed file(s) left in "
-              f"{spool}; every run reprocesses all input files in this mode")
+    # -a copies recursively preserving times; --chmod makes the files
+    # read-only on the destination, like the old version's chmod 0444.
+    # Never add --delete: the spool holds only the current run's
+    # files, so deleting receiver-side would wipe the whole archive.
+    cmd = ["rsync", "-a", "--chmod=Fugo+r,Fugo-wx",
+           f"{spool}/", cfg["remote"]]
+    if args.test:
+        print(f"test mode: skipping rsync (would run: {' '.join(cmd)})")
+        print(f"test mode: {processed} processed file(s) left in {spool}; "
+              "every run reprocesses all input files in this mode")
     else:
         print(f"rsync: {spool}/ -> {cfg['remote']}")
-        # -a copies recursively preserving times; --chmod makes the files
-        # read-only on the destination, like the old version's chmod 0444.
-        # Never add --delete: the spool holds only the current run's
-        # files, so deleting receiver-side would wipe the whole archive.
-        cmd = ["rsync", "-a", "--chmod=Fugo+r,Fugo-wx",
-               f"{spool}/", cfg["remote"]]
         if not run(cmd):
             fail("rsync failed; will retry next run")
         shutil.rmtree(spool)
