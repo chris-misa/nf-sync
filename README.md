@@ -7,7 +7,7 @@ Note: this project references nfdump (the 1.8.x branch in particular) as a submo
 
 ## Usage
 
-`nf_sync.py` is the current tool (the `OLD_VERSION/` perl scripts are its predecessor). Run it periodically (e.g. from cron), pointing it at a JSON config file:
+`nf_sync.py` is the main entrypoint. Run it periodically (e.g. from cron), pointing it at a JSON config file:
 
     ./nf_sync.py nf_sync.json
 
